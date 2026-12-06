@@ -66,9 +66,32 @@ export interface FeedbackRow {
   created_at: string
 }
 
+// Blocked site data (private mode, strict settings): reading window.localStorage throws a
+// SecurityError, and getItem/setItem may throw too. Then the ids live in memory for the page's
+// lifetime: stable within the visit, never one shared 'anon' id for every such visitor.
+const memoryIds = new Map<string, string>()
+function memoryId(key: string): string {
+  let v = memoryIds.get(key)
+  if (!v) {
+    v = crypto.randomUUID()
+    memoryIds.set(key, v)
+  }
+  return v
+}
+
+/** window.localStorage / sessionStorage, or undefined where reading them throws or they don't exist. */
+function globalStorage(name: 'localStorage' | 'sessionStorage'): Storage | undefined {
+  try {
+    const s = (globalThis as Record<string, unknown>)[name]
+    return s ? (s as Storage) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function readId(storage: Storage | undefined, key: string): string {
   try {
-    if (!storage) return 'anon'
+    if (!storage) return memoryId(key)
     let v = storage.getItem(key)
     if (!v) {
       v = crypto.randomUUID()
@@ -76,13 +99,13 @@ function readId(storage: Storage | undefined, key: string): string {
     }
     return v
   } catch {
-    return 'anon'
+    return memoryId(key)
   }
 }
 
 export function resolveIds(storage?: Storage): { visitor_id: string; session_id: string } {
-  const ls = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
-  const ss = typeof sessionStorage !== 'undefined' ? sessionStorage : ls
+  const ls = storage ?? globalStorage('localStorage')
+  const ss = globalStorage('sessionStorage') ?? ls
   return {
     visitor_id: readId(ls, 'fw:vid'),
     session_id: readId(ss, 'fw:sid'),
@@ -129,6 +152,19 @@ export function isAutomatedBrowser(nav?: { webdriver?: boolean; userAgent?: stri
   return nav.webdriver === true || (BOT_UA.test(ua) && !PHONE_UA.test(ua))
 }
 
+/** Host of the referring page (no path, no query: privacy); '' for none, unparseable, or our own host. */
+export function referrerHost(
+  referrer: string = (globalThis as { document?: { referrer?: string } }).document?.referrer ?? '',
+  hostname: string = (globalThis as { location?: { hostname?: string } }).location?.hostname ?? '',
+): string {
+  try {
+    const h = new URL(referrer).hostname
+    return h === hostname ? '' : h
+  } catch {
+    return ''
+  }
+}
+
 export function createFlywheelClient(config: FlywheelClientConfig): FlywheelClient {
   const { app, supabase = null, storage } = config
   const now = config.now ?? (() => new Date().toISOString())
@@ -153,7 +189,9 @@ export function createFlywheelClient(config: FlywheelClientConfig): FlywheelClie
   }
 
   const track: FlywheelClient['track'] = (event, props = {}) => {
-    insert('events', buildEventRow(app, event, props, resolveIds(storage), flywheelUid, now()))
+    // page_view carries the referrer host so first-party data shows who sends visitors (Cloudflare's free plan hides it)
+    const p = event === 'page_view' && props.ref === undefined ? { ...props, ref: referrerHost() } : props
+    insert('events', buildEventRow(app, event, p, resolveIds(storage), flywheelUid, now()))
   }
 
   return {
